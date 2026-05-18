@@ -1,3 +1,4 @@
+import os
 import argparse
 import cv2
 import numpy as np
@@ -22,8 +23,11 @@ PERCENTILE = 99         # 2D画像化時の正規化に使用するパーセン�
 def main():
     parser = argparse.ArgumentParser(description="2D Facial Landmark Detection from Event Camera RAW data")
     parser.add_argument("--input", type=str, required=True, help="Path to input .raw file")
-    parser.add_argument("--output", type=str, default="output.mp4", help="Path to output .mp4 file")
+    parser.add_argument("--out_dir", type=str, default="output", help="Directory to save output video and images")
     args = parser.parse_args()
+
+    # 出力用ディレクトリを作成
+    os.makedirs(args.out_dir, exist_ok=True)
 
     # 1. Initialize EventsIterator
     mv_iterator = EventsIterator(input_path=args.input, delta_t=STEP_SIZE_US)
@@ -50,11 +54,13 @@ def main():
     # 4. Setup VideoWriter
     fps = 1000000 // STEP_SIZE_US
     fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    out = cv2.VideoWriter(args.output, fourcc, fps, (width, height))
+    video_out_path = os.path.join(args.out_dir, "result.mp4")
+    out = cv2.VideoWriter(video_out_path, fourcc, fps, (width, height))
 
     print(f"Processing started. Output FPS will be {fps}.")
     print("Press 'q' to stop.")
 
+    frame_idx = 0
     for events in mv_iterator:
         if events.size == 0:
             continue
@@ -115,12 +121,16 @@ def main():
                     landmark_drawing_spec=None,
                     connection_drawing_spec=mp_drawing_styles.get_default_face_mesh_contours_style()
                 )
+            # 検出に成功したフレームを画像として保存
+            img_path = os.path.join(args.out_dir, f"frame_{frame_idx:06d}.png")
+            cv2.imwrite(img_path, display_img)
 
         # 画面表示
         cv2.imshow("Event Facial Landmarks", display_img)
         
         # 動画保存
         out.write(display_img)
+        frame_idx += 1
 
         # 'q'キーで終了
         if cv2.waitKey(1) & 0xFF == ord('q'):
