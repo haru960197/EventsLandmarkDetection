@@ -1,9 +1,9 @@
 import os
 import argparse
+import csv
 import cv2
 import numpy as np
 from collections import deque
-from metavision_core.event_io import EventsIterator
 import mediapipe as mp
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
@@ -20,17 +20,113 @@ POLARITY_MODE = "BOTH"  # 極性の処理: "ON", "OFF", "BOTH"
 BLUR_KERNEL_SIZE = (5, 5) # ランドマーク検出前のGaussianBlurカーネルサイズ
 PERCENTILE = 99         # 2D画像化時の正規化に使用するパーセンタイル値
 
+# ==========================================
+# CSV Events Iterator
+# ==========================================
+# CSVファイルからイベントを読み込むイテレータ
+# フォーマット:
+#   1行目: %geometry:W,H （解像度情報）
+#   2行目以降: x, y, polarity, timestamp
+EVENT_DTYPE = np.dtype([('x', '<u2'), ('y', '<u2'), ('p', '<i2'), ('t', '<i8')])
+
+class CsvEventsIterator:
+    """CSVファイルからイベントデータを読み込み、delta_t単位で返すイテレータ"""
+
+    def __init__(self, input_path, delta_t):
+        self._delta_t = delta_t
+        self._width, self._height = self._parse_geometry(input_path)
+        self._events = self._load_events(input_path)
+        self._index = 0
+
+    @staticmethod
+    def _parse_geometry(path):
+        """CSVファイルの先頭行から %geometry:W,H を解析して (width, height) を返す"""
+        with open(path, 'r') as f:
+            first_line = f.readline().strip()
+        if not first_line.startswith('%geometry:'):
+            raise ValueError(
+                f"CSVファイルの1行目に '%geometry:W,H' が必要です。"
+                f"取得された行: '{first_line}'"
+            )
+        dims = first_line.split(':')[1]
+        w, h = dims.split(',')
+        return int(w), int(h)
+
+    @staticmethod
+    def _load_events(path):
+        """CSVファイルからイベントデータを読み込み、構造化NumPy配列を返す"""
+        rows = []
+        with open(path, 'r') as f:
+            for line in f:
+                line = line.strip()
+                # コメント行・空行をスキップ
+                if not line or line.startswith('%'):
+                    continue
+                parts = line.split(',')
+                if len(parts) != 4:
+                    continue
+                try:
+                    x = int(parts[0].strip())
+                    y = int(parts[1].strip())
+                    p = int(parts[2].strip())
+                    t = int(parts[3].strip())
+                    rows.append((x, y, p, t))
+                except ValueError:
+                    # ヘッダ行等、数値変換できない行はスキップ
+                    continue
+
+        if not rows:
+            raise ValueError("CSVファイルに有効なイベントデータがありません。")
+
+        events = np.array(rows, dtype=EVENT_DTYPE)
+        # タイムスタンプ順にソート
+        events.sort(order='t')
+        return events
+
+    def get_size(self):
+        """解像度を (height, width) で返す（EventsIteratorと同じインターフェース）"""
+        return self._height, self._width
+
+    def __iter__(self):
+        self._index = 0
+        if len(self._events) == 0:
+            return self
+        self._current_t = int(self._events['t'][0])
+        return self
+
+    def __next__(self):
+        if self._index >= len(self._events):
+            raise StopIteration
+
+        t_end = self._current_t + self._delta_t
+        # 現在の時間ウィンドウ内のイベントを取得
+        mask = (self._events['t'][self._index:] < t_end)
+        count = int(np.sum(mask))
+        chunk = self._events[self._index:self._index + count]
+        self._index += count
+        self._current_t = t_end
+        return chunk
+
+
 def main():
-    parser = argparse.ArgumentParser(description="2D Facial Landmark Detection from Event Camera RAW data")
-    parser.add_argument("--input", type=str, required=True, help="Path to input .raw file")
+    parser = argparse.ArgumentParser(description="2D Facial Landmark Detection from Event Camera data (RAW/CSV)")
+    parser.add_argument("--input", type=str, required=True, help="Path to input .raw or .csv file")
     parser.add_argument("--out_dir", type=str, default="output", help="Directory to save output video and images")
     args = parser.parse_args()
 
     # 出力用ディレクトリを作成
     os.makedirs(args.out_dir, exist_ok=True)
 
-    # 1. Initialize EventsIterator
-    mv_iterator = EventsIterator(input_path=args.input, delta_t=STEP_SIZE_US)
+    # 1. Initialize EventsIterator (ファイル形式を自動判定)
+    input_ext = os.path.splitext(args.input)[1].lower()
+    if input_ext == '.csv':
+        mv_iterator = CsvEventsIterator(input_path=args.input, delta_t=STEP_SIZE_US)
+    elif input_ext == '.raw':
+        from metavision_core.event_io import EventsIterator
+        mv_iterator = EventsIterator(input_path=args.input, delta_t=STEP_SIZE_US)
+    else:
+        raise ValueError(f"未対応のファイル形式です: '{input_ext}' (.raw または .csv を指定してください)")
+
     height, width = mv_iterator.get_size()
     print(f"Camera Resolution: {width}x{height}")
 
